@@ -1,0 +1,222 @@
+# Yampah Water Flux - Hypsometric Method
+
+library(tidyverse)
+library(lubridate)
+library(readxl)
+
+log <- read.csv("sample_log (4).csv")
+log <- log |> mutate(across(where(is.character), str_trim))
+log <- log |> mutate(timestamp = mdy_hms(paste(date, sample_time)))
+
+yampah_log <- log |>
+  filter(site == "yampah") |>
+  filter(!grepl("_T0$|_T25$", sample_id)) |>
+  arrange(timestamp)
+
+cat("Yampah campaigns:\n")
+print(unique(yampah_log$campaign_code))
+cat("NA timestamps:", sum(is.na(yampah_log$timestamp)), "\n")
+
+vm_full <- read.csv("/Users/aliyakhan/Desktop/ELKVMW_full.csv") |>
+  mutate(
+    DateTimeStamp = parse_date_time(DateTimeStamp, orders = c("m/d/y H:M", "m/d/y")),
+    timestamp     = DateTimeStamp + minutes(30),
+    yam_pred_m    = 0.9831 * Level + 0.4839,
+    yam_pred_m    = if_else(yam_pred_m < 0.20, NA_real_, yam_pred_m)
+  ) |>
+  select(timestamp, vm_level_m = Level, yam_pred_m)
+
+yampah_vm <- yampah_log |>
+  left_join(vm_full, by = "timestamp")
+
+cat("Coverage check:\n")
+yampah_vm |>
+  group_by(campaign_code) |>
+  summarise(
+    date_range = paste(format(min(timestamp)), "to", format(max(timestamp))),
+    n_level_na = sum(is.na(yam_pred_m)),
+    n_level_ok = sum(!is.na(yam_pred_m))
+  ) |> print()
+
+noaa_cal_yam <- yampah_vm |>
+  filter(!is.na(yam_pred_m), !is.na(tide_height_ft)) |>
+  mutate(noaa_m = tide_height_ft * 0.3048)
+
+mod_noaa_yam <- lm(yam_pred_m ~ noaa_m, data = noaa_cal_yam)
+cat("\nNOAA -> Yampah regression R²:", round(summary(mod_noaa_yam)$r.squared, 4), "\n")
+
+# Apply gap-fill
+yampah_vm <- yampah_vm |>
+  mutate(
+    noaa_m    = tide_height_ft * 0.3048,
+    level_cal = if_else(
+      is.na(yam_pred_m),
+      predict(mod_noaa_yam, newdata = data.frame(noaa_m = noaa_m)),
+      yam_pred_m
+    )
+  )
+
+# Verify coverage
+cat("Level coverage after gap-fill:\n")
+yampah_vm |>
+  group_by(campaign_code) |>
+  summarise(n_level_ok = sum(!is.na(level_cal))) |>
+  print()
+
+hyps <- read_csv("/Users/aliyakhan/Desktop/Yampah_hyposmetric.csv") |>
+  rename(
+    level_m   = Plane_Height_NAVD88_m,
+    area_2d   = Area_2D_m2,
+    volume_m3 = Volume_m3
+  ) |>
+  select(level_m, area_2d, volume_m3) |>
+  arrange(level_m)
+
+get_volume <- function(level_m) {
+  if (is.na(level_m)) return(NA_real_)
+  if (level_m <= min(hyps$level_m)) return(min(hyps$volume_m3))
+  if (level_m >= max(hyps$level_m)) return(max(hyps$volume_m3))
+  approx(hyps$level_m, hyps$volume_m3, xout = level_m)$y
+}
+
+yampah_vm <- yampah_vm |> filter(!is.na(timestamp))
+yampah_vm$yam_dis_m3 <- NA_real_
+
+for (i in 1:nrow(yampah_vm)) {
+  prev_time <- yampah_vm$timestamp[i] - (60 * 60)
+  prev_row  <- which(yampah_vm$timestamp == prev_time)
+  
+  if (length(prev_row) == 0) next
+  prev_row <- prev_row[1]
+  
+  # Skip if previous row is from a different campaign
+  if (yampah_vm$campaign_code[prev_row] != yampah_vm$campaign_code[i]) next
+  
+  lev_now  <- yampah_vm$level_cal[i]
+  lev_prev <- yampah_vm$level_cal[prev_row]
+  
+  if (is.na(lev_now) || is.na(lev_prev)) next
+  
+  vol_now  <- get_volume(lev_now)
+  vol_prev <- get_volume(lev_prev)
+  
+  yampah_vm$yam_dis_m3[i] <- vol_now - vol_prev  # m³/hr
+}
+
+cat("Discharge summary:\n")
+print(summary(yampah_vm$yam_dis_m3))
+
+cat("Total flood (m³):", round(sum(yampah_vm$yam_dis_m3[yampah_vm$yam_dis_m3 > 0], na.rm=TRUE)), "\n")
+cat("Total ebb (m³):  ", round(sum(yampah_vm$yam_dis_m3[yampah_vm$yam_dis_m3 < 0], na.rm=TRUE)), "\n")
+cat("Net (m³):        ", round(sum(yampah_vm$yam_dis_m3, na.rm=TRUE)), "\n")
+cat("Net as % flood:  ", round(sum(yampah_vm$yam_dis_m3, na.rm=TRUE) /
+                                 sum(yampah_vm$yam_dis_m3[yampah_vm$yam_dis_m3 > 0], na.rm=TRUE) * 100, 1), "%\n")
+
+# Flood/ebb balance
+yampah_vm |>
+  filter(!is.na(yam_dis_m3)) |>
+  summarise(
+    mean_flood = mean(yam_dis_m3[yam_dis_m3 > 0], na.rm = TRUE),
+    mean_ebb   = mean(yam_dis_m3[yam_dis_m3 < 0], na.rm = TRUE),
+    max_flood  = max(yam_dis_m3, na.rm = TRUE),
+    max_ebb    = min(yam_dis_m3, na.rm = TRUE)
+  )
+
+# Per campaign balance
+yampah_vm |>
+  filter(!is.na(yam_dis_m3)) |>
+  group_by(campaign_code) |>
+  summarise(
+    flood   = sum(yam_dis_m3[yam_dis_m3 > 0], na.rm = TRUE),
+    ebb     = sum(yam_dis_m3[yam_dis_m3 < 0], na.rm = TRUE),
+    net_pct = round((flood + ebb) / flood * 100, 1)
+  )
+
+yampah_vm |>
+  filter(!is.na(yam_dis_m3)) |>
+  ggplot(aes(x = timestamp, y = yam_dis_m3, colour = i_o)) +
+  geom_line(colour = "black") +
+  geom_point(size = 2) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c("Incoming" = "#2166ac", "Outgoing" = "#d73027")) +
+  scale_y_continuous(labels = scales::comma) +
+  facet_wrap(~campaign_code, scales = "free_x", ncol = 2) +
+  labs(x = "Time", y = "Discharge (m³/hr)",
+       title = "Yampah Discharge by Campaign",
+       colour = "Tide") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+#hester hyposmetric look-up table
+
+library(terra)
+library(tidyverse)
+
+DEM       <- rast("/Users/aliyakhan/Desktop/Hester_P3_Bathy/hester_clipped_m_NAVD88.tif")
+DEM       <- trim(DEM)
+DEM_proj  <- project(DEM, "EPSG:32610")
+A         <- as.matrix(DEM_proj, wide = TRUE)  # metres NAVD88
+pixel_area_m2 <- res(DEM_proj)[1] * res(DEM_proj)[2]
+
+# Define water level range to cover full DEM elevation range
+elev_min <- floor(min(A, na.rm = TRUE) * 100) / 100   # round down to nearest cm
+elev_max <- ceiling(max(A, na.rm = TRUE) * 100) / 100 # round up to nearest cm
+levels_m <- seq(elev_min, elev_max, by = 0.01)        # 1cm increments
+
+cat("Building hypsometric table:\n")
+cat("Elevation range:", elev_min, "to", elev_max, "m NAVD88\n")
+cat("Number of levels:", length(levels_m), "\n")
+
+# For each water level, compute inundated area and volume
+hyps_hester <- tibble(
+  Plane_Height_NAVD88_m = levels_m,
+  Area_2D_m2            = NA_real_,
+  Volume_m3             = NA_real_
+)
+
+for (j in seq_along(levels_m)) {
+  lev <- levels_m[j]
+  depth <- lev - A                                          # depth at each pixel
+  flooded <- depth > 0                                      # TRUE where inundated
+  hyps_hester$Area_2D_m2[j] <- sum(flooded, na.rm = TRUE) * pixel_area_m2
+  hyps_hester$Volume_m3[j]  <- sum(depth[flooded], na.rm = TRUE) * pixel_area_m2
+}
+
+cat("Hypsometric table built:", nrow(hyps_hester), "rows\n")
+print(head(hyps_hester, 10))
+
+# Save — equivalent format to Yampah CSV
+write_csv(hyps_hester, 
+          "/Users/aliyakhan/Desktop/Hester_hypsometric_table.csv")
+cat("Saved: Hester_hypsometric_table.csv\n")
+
+get_volume_hester <- function(level_m) {
+  if (is.na(level_m)) return(NA_real_)
+  if (level_m <= min(hyps_hester$Plane_Height_NAVD88_m)) return(min(hyps_hester$Volume_m3))
+  if (level_m >= max(hyps_hester$Plane_Height_NAVD88_m)) return(max(hyps_hester$Volume_m3))
+  approx(hyps_hester$Plane_Height_NAVD88_m, hyps_hester$Volume_m3, xout = level_m)$y
+}
+
+hester_vm$hes_dis_m3 <- NA_real_
+
+for (i in 1:nrow(hester_vm)) {
+  prev_time <- hester_vm$timestamp[i] - (60 * 60)
+  prev_row  <- which(hester_vm$timestamp == prev_time)
+  
+  if (length(prev_row) == 0) next
+  prev_row <- prev_row[1]
+  
+  # Skip if previous row is from a different campaign
+  if (hester_vm$campaign_code[prev_row] != hester_vm$campaign_code[i]) next
+  
+  lev_now  <- hester_vm$level_cal[i]
+  lev_prev <- hester_vm$level_cal[prev_row]
+  
+  if (is.na(lev_now) || is.na(lev_prev)) next
+  
+  vol_now  <- get_volume_hester(lev_now)
+  vol_prev <- get_volume_hester(lev_prev)
+  
+  hester_vm$hes_dis_m3[i] <- vol_now - vol_prev  # m³/hr
+}
+
